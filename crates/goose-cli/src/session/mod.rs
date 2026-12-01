@@ -1278,8 +1278,7 @@ impl CliSession {
             },
             SessionTarget::Existing(id) => {
                 match self
-                    .agent
-                    .config
+                    .services
                     .session_manager
                     .get_session(&id, true)
                     .await
@@ -1481,13 +1480,20 @@ impl CliSession {
         sorted_extensions.sort_by_key(|a| a.name());
 
         for extension in &sorted_extensions {
+            // 1.61 hat die Transport-Varianten aus `ExtensionConfig` heraus in das oi-kit-
+            // Transport-Enum verschoben; stdio/streamable_http liegen jetzt unter `External`.
+            // Bewusst OHNE `_`-Arm: kommt ein dritter Transport dazu, soll der Compiler das
+            // sagen, statt ihn hier still falsch zu beschriften.
             let (extension_type, description) = match extension {
-                ExtensionConfig::Stdio { description, .. } => ("stdio", description),
                 ExtensionConfig::Builtin { description, .. } => ("builtin", description),
                 ExtensionConfig::Platform { description, .. } => ("platform", description),
-                ExtensionConfig::StreamableHttp { description, .. } => {
-                    ("streamable_http", description)
-                }
+                ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
+                    description,
+                    ..
+                }) => ("stdio", description),
+                ExtensionConfig::External(
+                    oi_kit_agent::extension::ExtensionConfig::StreamableHttp { description, .. },
+                ) => ("streamable_http", description),
             };
             table.add_row(vec![
                 Cell::new(extension.name()),
