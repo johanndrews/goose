@@ -7,11 +7,12 @@ use crate::{
     session::extension_data::{EnabledExtensionsState, ExtensionState},
     session::{Session, SessionManager, SessionType},
 };
+use crate::recipe::Recipe;
 use anyhow::{anyhow, Result};
-use oi_kit_agent::max_turns::MAX_TURNS_MESSAGE;
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use oi_kit_agent::final_output::FinalOutputTool;
+use oi_kit_agent::max_turns::MAX_TURNS_MESSAGE;
 use oi_kit_agent::subagent::{SubagentOutcome, SubagentUpdate};
 use rmcp::model::Role;
 use serde::Serialize;
