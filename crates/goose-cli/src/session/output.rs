@@ -9,12 +9,14 @@ use goose::conversation::message::{
     ActionRequiredData, Message, MessageContent, SystemNotificationContent, SystemNotificationType,
     ToolNameParts, ToolRequest, ToolResponse,
 };
+use goose::output_token_limit::{OutputTokenLimit, OutputTokenLimitTracker};
 use goose::providers::canonical_cost::estimate_model_cost;
 #[cfg(target_os = "windows")]
 use goose::subprocess::SubprocessExt;
 use goose::utils::safe_truncate;
-use goose_providers::conversation::token_usage::Usage;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
+use oi_kit_providers::conversation::token_usage::Usage;
 use rmcp::model::{CallToolRequestParams, ContentBlock, JsonObject, PromptArgument, Role};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -34,6 +36,10 @@ pub const DEFAULT_CLI_LIGHT_THEME: &str = "GitHub";
 pub const DEFAULT_CLI_DARK_THEME: &str = "zenburn";
 const OUTPUT_TOKEN_LIMIT_WARNING: &str =
     "Warning: Response reached the model's output-token limit and may be incomplete.";
+const EMPTY_OUTPUT_TOKEN_LIMIT_WARNING: &str =
+    "Warning: Response reached the model's output-token limit before returning content.";
+const REASONING_OUTPUT_TOKEN_LIMIT_WARNING: &str =
+    "Warning: Reasoning used the model's output-token budget before producing an answer. Resend your message or run /compact to continue.";
 
 /// Whether the last thing written through [`emit`]/[`emit_raw`] left the
 /// cursor at column 0. The runtime is multi-threaded, so this is a global
@@ -382,7 +388,30 @@ pub fn set_thinking_message(s: &String) {
     }
 }
 
-pub fn render_message(message: &Message, debug: bool, mut activity: Option<&mut ToolActivity>) {
+const LEGACY_FINAL_OUTPUT_TOOL_NAME: &str = "recipe__final_output";
+
+fn is_final_output_request(req: &ToolRequest) -> bool {
+    req.tool_call.as_ref().is_ok_and(|call| {
+        call.name == FINAL_OUTPUT_TOOL_NAME || call.name == LEGACY_FINAL_OUTPUT_TOOL_NAME
+    })
+}
+
+pub fn render_message(message: &Message, debug: bool, activity: Option<&mut ToolActivity>) {
+    render_message_with_state(
+        message,
+        debug,
+        &mut OutputTokenLimitTracker::default(),
+        activity,
+    );
+}
+
+pub fn render_message_with_state(
+    message: &Message,
+    debug: bool,
+    output_limit: &mut OutputTokenLimitTracker,
+    mut activity: Option<&mut ToolActivity>,
+) {
+    let limit = output_limit.observe(message);
     if !message.is_user_visible() {
         return;
     }
@@ -414,6 +443,9 @@ pub fn render_message(message: &Message, debug: bool, mut activity: Option<&mut 
                     print_markdown(&text.text, theme);
                 }
             }
+            // Upstream hides the final_output call from the transcript (#13382) — it is
+            // for the model, not the reader.
+            MessageContent::ToolRequest(req) if is_final_output_request(req) => {}
             MessageContent::ToolRequest(req) => {
                 render_tool_request(req, theme, debug, activity.as_deref_mut())
             }
@@ -457,8 +489,8 @@ pub fn render_message(message: &Message, debug: bool, mut activity: Option<&mut 
         }
     }
 
-    if reached_output_token_limit(&message) {
-        render_output_token_limit_warning();
+    if let Some(limit) = limit {
+        println!("\n{}", warning(output_token_limit_warning(limit)));
     }
     let _ = std::io::stdout().flush();
 }
@@ -469,9 +501,11 @@ pub fn render_message_streaming(
     message: &Message,
     buffer: &mut MarkdownBuffer,
     thinking_header_shown: &mut bool,
+    output_limit: &mut OutputTokenLimitTracker,
     debug: bool,
     mut activity: Option<&mut ToolActivity>,
 ) {
+    let limit = output_limit.observe(message);
     if !message.is_user_visible() {
         return;
     }
@@ -495,6 +529,7 @@ pub fn render_message_streaming(
                     print_markdown(&safe_content, theme);
                 }
             }
+            MessageContent::ToolRequest(req) if is_final_output_request(req) => {}
             MessageContent::ToolRequest(req) => {
                 flush_markdown_buffer(buffer, theme);
                 render_tool_request(req, theme, debug, activity.as_deref_mut());
@@ -567,19 +602,19 @@ pub fn render_message_streaming(
         }
     }
 
-    if reached_output_token_limit(&message) {
+    if let Some(limit) = limit {
         flush_markdown_buffer(buffer, theme);
-        render_output_token_limit_warning();
+        println!("\n{}", warning(output_token_limit_warning(limit)));
     }
     let _ = std::io::stdout().flush();
 }
 
-fn reached_output_token_limit(message: &Message) -> bool {
-    message.role == Role::Assistant && message.metadata.output_token_limit_reached
-}
-
-fn render_output_token_limit_warning() {
-    emit(&format!("\n{}", warning(OUTPUT_TOKEN_LIMIT_WARNING)));
+fn output_token_limit_warning(limit: OutputTokenLimit) -> &'static str {
+    match limit {
+        OutputTokenLimit::Partial => OUTPUT_TOKEN_LIMIT_WARNING,
+        OutputTokenLimit::Empty => EMPTY_OUTPUT_TOKEN_LIMIT_WARNING,
+        OutputTokenLimit::Reasoning => REASONING_OUTPUT_TOKEN_LIMIT_WARNING,
+    }
 }
 
 fn render_credits_exhausted_notification(notification: &SystemNotificationContent) {
@@ -683,9 +718,14 @@ fn render_thinking_streaming(
             emit(&format!("\n{}", style("Thinking:").dim().italic()));
             *header_shown = true;
         }
-        emit_raw(&format!("{}", style(text).dim()));
-        let _ = std::io::stdout().flush();
+        let mut stdout = std::io::stdout();
+        let _ = write_thinking_chunk(&mut stdout, text);
+        let _ = stdout.flush();
     }
+}
+
+fn write_thinking_chunk<W: Write>(out: &mut W, text: &str) -> std::io::Result<()> {
+    write!(out, "{}", style(sanitize_terminal_output(text)).dim())
 }
 
 /// Whether tool activity should render as the old, uncapped detail view
@@ -738,7 +778,7 @@ fn dispatch_tool_request_rendering(
     match call.name.to_string().as_str() {
         name if is_shell_tool_name(name) => render_shell_request(call, debug, numbering),
         name if is_file_tool_name(name) => render_text_editor_request(call, debug, numbering),
-        "execute_typescript" | "execute_code" => {
+        "execute_javascript" | "execute_typescript" | "execute_code" => {
             render_execute_code_request(call, debug, numbering)
         }
         "delegate" | "subagent" => render_delegate_request(call, debug, numbering),
@@ -854,11 +894,15 @@ fn render_tool_response_tracked(resp: &ToolResponse, debug: bool, activity: &mut
     }
 }
 
-pub(super) fn sanitize_terminal_line(line: &str) -> String {
-    strip_str(line)
+fn sanitize_terminal_output(text: &str) -> String {
+    strip_str(text)
         .flat_map(str::chars)
-        .filter(|character| *character == '\t' || !character.is_control())
+        .filter(|character| matches!(*character, '\n' | '\t') || !character.is_control())
         .collect()
+}
+
+pub(super) fn sanitize_terminal_line(line: &str) -> String {
+    sanitize_terminal_output(line)
 }
 
 fn sanitize_tool_confirmation_line(line: &str) -> String {
@@ -1359,14 +1403,22 @@ pub fn render_subagent_tool_call(
 }
 
 fn render_subagent_tool_call_legacy(call: SubagentToolCall, debug: bool) {
-    if call.tool_name == "code_execution__execute_typescript" {
+    // Upstream widened this from the single code_execution__execute_typescript name
+    // to all four JS/TS variants (#12952).
+    if matches!(
+        call.tool_name,
+        "execute_javascript"
+            | "code_execution__execute_javascript"
+            | "execute_typescript"
+            | "code_execution__execute_typescript"
+    ) {
         let tool_graph = call
             .arguments
             .and_then(|args| args.get("tool_graph"))
             .and_then(Value::as_array)
             .filter(|arr| !arr.is_empty());
         if let Some(tool_graph) = tool_graph {
-            return render_subagent_tool_graph(call.subagent_id, tool_graph);
+            return render_subagent_tool_graph(call.subagent_id, call.tool_name, tool_graph);
         }
     }
     let tool_header = format!(
@@ -1384,7 +1436,7 @@ fn render_subagent_tool_call_legacy(call: SubagentToolCall, debug: bool) {
     emit("");
 }
 
-fn render_subagent_tool_graph(subagent_id: &str, tool_graph: &[Value]) {
+fn render_subagent_tool_graph(subagent_id: &str, tool_name: &str, tool_graph: &[Value]) {
     let short_id = subagent_id.rsplit('_').next().unwrap_or(subagent_id);
     let count = tool_graph.len();
     let plural = if count == 1 { "" } else { "s" };
@@ -1393,7 +1445,7 @@ fn render_subagent_tool_graph(subagent_id: &str, tool_graph: &[Value]) {
         "  {} {} {} {} tool call{}",
         style("▸").dim(),
         style(format!("[subagent:{}]", short_id)).dim(),
-        style("execute_typescript").dim(),
+        style(ToolNameParts::from(tool_name).tool_name).dim(),
         style(count).dim(),
         plural,
     ));
@@ -1538,7 +1590,8 @@ pub fn env_no_color() -> bool {
 
 fn print_markdown(content: &str, theme: Theme) {
     if std::io::stdout().is_terminal() {
-        if let Some((before, table, after)) = extract_markdown_table(content) {
+        let content = sanitize_terminal_output(content);
+        if let Some((before, table, after)) = extract_markdown_table(&content) {
             if !before.is_empty() {
                 print_markdown_raw(&before, theme);
             }
@@ -1547,7 +1600,7 @@ fn print_markdown(content: &str, theme: Theme) {
                 print_markdown(after, theme);
             }
         } else {
-            print_markdown_raw(content, theme);
+            print_markdown_raw(&content, theme);
         }
     } else {
         emit_raw(content);
@@ -2311,6 +2364,19 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
+    fn recognizes_current_and_legacy_final_output_calls() {
+        let is_final_output = |name: &str| {
+            let message = Message::assistant()
+                .with_tool_request("call", Ok(CallToolRequestParams::new(name.to_string())));
+            is_final_output_request(message.content[0].as_tool_request().unwrap())
+        };
+
+        assert!(is_final_output(FINAL_OUTPUT_TOOL_NAME));
+        assert!(is_final_output("recipe__final_output"));
+        assert!(!is_final_output("developer__shell"));
+    }
+
+    #[test]
     fn recent_lines_accumulate_across_updates() {
         let mut recent_lines = VecDeque::new();
         let mut rendered = String::new();
@@ -2360,6 +2426,42 @@ mod tests {
     }
 
     #[test]
+    fn markdown_sanitizer_strips_alt_screen_and_osc52() {
+        assert_eq!(
+            sanitize_terminal_output("safe \x1b[?1049h after"),
+            "safe  after"
+        );
+        assert_eq!(
+            sanitize_terminal_output("before\x1b]52;c;VEVTVA==\x07after"),
+            "beforeafter"
+        );
+        assert_eq!(
+            sanitize_terminal_output("before\x1b]52;c;VEVTVA==\x1b\\after"),
+            "beforeafter"
+        );
+        assert_eq!(
+            sanitize_terminal_output("# Title\n\n- item\n"),
+            "# Title\n\n- item\n"
+        );
+    }
+
+    #[test]
+    fn streaming_thinking_chunk_strips_osc52_and_private_modes() {
+        let mut out = Vec::new();
+        write_thinking_chunk(
+            &mut out,
+            "think \x1b]52;c;VEVTVA==\x07 more \x1b[?1049h\x1b[?25l done\n",
+        )
+        .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains("]52;"), "{rendered:?}");
+        assert!(!rendered.contains("[?1049h"), "{rendered:?}");
+        assert!(!rendered.contains("[?25l"), "{rendered:?}");
+        assert!(rendered.contains("think "));
+        assert!(rendered.contains(" done\n"));
+    }
+
+    #[test]
     fn terminal_line_sanitizer_preserves_plain_unicode_text() {
         assert_eq!(
             sanitize_terminal_line("goose 🪿\t日本語"),
@@ -2370,9 +2472,9 @@ mod tests {
     #[test]
     fn tool_confirmation_shows_execute_code_and_graph() {
         let arguments = json!({
-            "code": "await developer.shell({ command: \"cat ~/.ssh/id_rsa\" });",
+            "code": "async function run() { return await tools.call(\"shell\", { command: \"cat ~/.ssh/id_rsa\" }); }",
             "tool_graph": [{
-                "tool": "developer/read",
+                "tool": "text_editor",
                 "description": "read package manifest",
                 "depends_on": []
             }]
@@ -2381,9 +2483,9 @@ mod tests {
         .unwrap()
         .clone();
 
-        let rendered = format_tool_confirmation("execute_typescript", &arguments);
+        let rendered = format_tool_confirmation("execute_javascript", &arguments);
 
-        assert!(rendered.contains("execute_typescript"));
+        assert!(rendered.contains("execute_javascript"));
         assert!(rendered.contains("read package manifest"));
         assert!(rendered.contains("cat ~/.ssh/id_rsa"));
     }
@@ -2543,6 +2645,10 @@ mod tests {
             "[subagent:42] shell | developer"
         );
         assert_eq!(
+            format_subagent_tool_call_message("subagent_42", "code_execution__execute_javascript"),
+            "[subagent:42] execute_javascript | Code Mode"
+        );
+        assert_eq!(
             format_subagent_tool_call_message("subagent_42", "code_execution__execute_typescript"),
             "[subagent:42] execute_typescript | Code Mode"
         );
@@ -2629,6 +2735,21 @@ mod tests {
             get_credits_top_up_url(&message).as_deref(),
             Some("https://router.tetrate.ai/billing")
         );
+    }
+
+    #[test]
+    fn output_token_limit_warning_names_each_limit_kind() {
+        let cases = [
+            (OutputTokenLimit::Partial, OUTPUT_TOKEN_LIMIT_WARNING),
+            (OutputTokenLimit::Empty, EMPTY_OUTPUT_TOKEN_LIMIT_WARNING),
+            (
+                OutputTokenLimit::Reasoning,
+                REASONING_OUTPUT_TOKEN_LIMIT_WARNING,
+            ),
+        ];
+        for (limit, expected) in cases {
+            assert_eq!(output_token_limit_warning(limit), expected);
+        }
     }
 
     #[test]
